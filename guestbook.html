@@ -70,7 +70,7 @@
       const box = document.getElementById("messages");
 
       try {
-        const response = await fetch("/api/guestbook");
+        const response = await fetch("/api/guestbook", { cache: "no-store" });
 
         if (!response.ok) throw new Error("Request failed");
 
