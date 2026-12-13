@@ -22,6 +22,13 @@ const ARCHIVE_PAGES_PER_RUN = 5;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// Cloudflare can keep a cached entry past its max-age, so cache keys carry
+// a time slot: once the slot has passed, the old entry is never looked up.
+function cacheKeyFor(request, path, seconds) {
+  const slot = Math.floor(Date.now() / (seconds * 1000));
+  return new Request(new URL(`${path}?slot=${slot}`, request.url).toString());
+}
+
 function json(data, status = 200, headers = {}) {
   return Response.json(data, { status, headers });
 }
@@ -285,7 +292,7 @@ async function fetchPlayingNow(env) {
 async function getMood(request, env, ctx) {
   // Cache the answer so every page view doesn't spend Gemini quota
   const cache = caches.default;
-  const cacheKey = new Request(new URL("/api/mood", request.url).toString());
+  const cacheKey = cacheKeyFor(request, "/api/mood", MOOD_CACHE_SECONDS);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -681,7 +688,7 @@ async function getArchiveStats(env) {
 
 async function getMusic(request, env, ctx) {
   const cache = caches.default;
-  const cacheKey = new Request(new URL("/api/music", request.url).toString());
+  const cacheKey = cacheKeyFor(request, "/api/music", MUSIC_CACHE_SECONDS);
 
   const cached = await cache.match(cacheKey);
   if (cached) return cached;
@@ -707,6 +714,16 @@ async function getMusic(request, env, ctx) {
   } else {
     failed = true;
     console.error("Recent listens failed:", recentResult.reason);
+
+    // Show the newest archived plays rather than an empty list
+    const archived = await env.DB.prepare(`
+      SELECT track_name, artist, album_art, track_url, played_at
+      FROM nowplaying_archive
+      ORDER BY played_at DESC
+      LIMIT 6
+    `).all();
+
+    recent = archived.results;
   }
 
   // ListenBrainz can lag behind Spotify, so Discord's live Spotify
@@ -728,13 +745,22 @@ async function getMusic(request, env, ctx) {
     return json({ error: "Music history unavailable" }, 502);
   }
 
+  // Browsers always ask again; only a complete answer is shared for 30s
   const response = json(
     { now_playing: nowPlaying, recent },
     200,
-    { "Cache-Control": `public, max-age=${MUSIC_CACHE_SECONDS}` }
+    { "Cache-Control": "no-store" }
   );
 
-  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  if (!failed) {
+    const shared = json(
+      { now_playing: nowPlaying, recent },
+      200,
+      { "Cache-Control": `public, max-age=${MUSIC_CACHE_SECONDS}` }
+    );
+
+    ctx.waitUntil(cache.put(cacheKey, shared));
+  }
 
   return response;
 }
