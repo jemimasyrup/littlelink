@@ -1,5 +1,6 @@
-const LASTFM_KEY = "be3c5d62a114a966685354a725e8738e";
-const LASTFM_USER = "hp173011";
+// Your ListenBrainz username. Can also be set as a LISTENBRAINZ_USER
+// variable in the Cloudflare dashboard, which wins over this one.
+const LISTENBRAINZ_USER = "hp173011";
 const DISCORD_ID = "783776027846639688";
 
 // gemini-2.0-flash has been retired by Google. Override with a GEMINI_MODEL
@@ -12,11 +13,12 @@ const GUESTBOOK_COOLDOWN_SECONDS = 30;
 // How fresh the stored Discord presence must be before we ask Lanyard again
 const PRESENCE_MAX_AGE_SECONDS = 45;
 
-// How far back the music archive is filled in from Last.fm, and how many
-// pages (200 plays each) are fetched per run while catching up
-const ARCHIVE_BACKFILL_DAYS = 90;
-const ARCHIVE_BACKFILL_PAGES_PER_RUN = 3;
-const ARCHIVE_PAGE_SIZE = 200;
+// How long the home page's "Listening to" and history answer is reused
+const MUSIC_CACHE_SECONDS = 30;
+
+// ListenBrainz returns at most 1000 listens per request
+const LISTENS_PAGE_SIZE = 1000;
+const ARCHIVE_PAGES_PER_RUN = 5;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -187,41 +189,93 @@ async function postGuestbook(request, env) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Last.fm                                                             */
+/* ListenBrainz                                                        */
 /* ------------------------------------------------------------------ */
 
-async function fetchRecentTracks({ limit = 5, page = 1, from, to } = {}) {
-  const params = new URLSearchParams({
-    method: "user.getrecenttracks",
-    user: LASTFM_USER,
-    api_key: LASTFM_KEY,
-    format: "json",
-    limit: String(limit),
-    page: String(page)
-  });
+// Last.fm stopped letting free API keys read listening history on
+// 1 December 2026, so plays now come from ListenBrainz (free, no key).
 
-  if (from) params.set("from", String(from));
-  if (to) params.set("to", String(to));
+function listenBrainzUser(env) {
+  const user = (env.LISTENBRAINZ_USER || LISTENBRAINZ_USER).trim();
 
-  const response = await fetch(`https://ws.audioscrobbler.com/2.0/?${params}`);
+  if (!user || user === "CHANGE_ME") {
+    throw new Error("Set LISTENBRAINZ_USER in worker.js or the Cloudflare dashboard");
+  }
+
+  return user;
+}
+
+async function listenBrainz(env, path, params = {}) {
+  const user = encodeURIComponent(listenBrainzUser(env));
+  const query = new URLSearchParams(
+    Object.entries(params).filter(([, value]) => value !== undefined && value !== null)
+  );
+
+  const response = await fetch(
+    `https://api.listenbrainz.org/1/user/${user}/${path}?${query}`,
+    { headers: { "User-Agent": "weeluke.co.uk (https://weeluke.co.uk)" } }
+  );
 
   if (!response.ok) {
-    throw new Error(`Last.fm responded with ${response.status}`);
+    throw new Error(`ListenBrainz responded with ${response.status}`);
   }
 
   const data = await response.json();
 
-  if (data.error) {
-    throw new Error(`Last.fm error ${data.error}: ${data.message}`);
+  return data.payload?.listens || [];
+}
+
+// Turns a ListenBrainz listen into the shape the site uses everywhere
+function normalizeListen(listen) {
+  const meta = listen.track_metadata || {};
+  const info = meta.additional_info || {};
+  const mapping = meta.mbid_mapping || {};
+
+  const trackName = meta.track_name || "";
+  const artist = meta.artist_name || "";
+
+  let albumArt = "";
+
+  if (mapping.caa_release_mbid && mapping.caa_id) {
+    albumArt = `https://coverartarchive.org/release/${mapping.caa_release_mbid}/${mapping.caa_id}-250.jpg`;
   }
 
-  const tracks = data.recenttracks?.track || [];
+  let trackUrl = "";
+
+  if (/^https?:\/\//i.test(info.origin_url || "")) {
+    trackUrl = info.origin_url;
+  } else if (info.spotify_id) {
+    trackUrl = info.spotify_id;
+  } else if (trackName) {
+    trackUrl = `https://open.spotify.com/search/${encodeURIComponent(`${trackName} ${artist}`)}`;
+  }
 
   return {
-    // Last.fm returns a bare object instead of an array when there is one track
-    tracks: Array.isArray(tracks) ? tracks : [tracks],
-    totalPages: Number(data.recenttracks?.["@attr"]?.totalPages) || 1
+    track_name: trackName,
+    artist,
+    album: meta.release_name || "",
+    album_art: albumArt,
+    track_url: trackUrl,
+    played_at: listen.listened_at
+      ? new Date(listen.listened_at * 1000).toISOString()
+      : null
   };
+}
+
+async function fetchListens(env, { count = 25, maxTs, minTs } = {}) {
+  const listens = await listenBrainz(env, "listens", {
+    count: String(count),
+    max_ts: maxTs === undefined ? undefined : String(maxTs),
+    min_ts: minTs === undefined ? undefined : String(minTs)
+  });
+
+  return listens.map(listen => ({ ...normalizeListen(listen), uts: listen.listened_at }));
+}
+
+async function fetchPlayingNow(env) {
+  const listens = await listenBrainz(env, "playing-now");
+
+  return listens[0] ? normalizeListen(listens[0]) : null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -241,10 +295,10 @@ async function getMood(request, env, ctx) {
       throw new Error("GEMINI_API_KEY is not set");
     }
 
-    const { tracks } = await fetchRecentTracks({ limit: 5 });
+    const tracks = await fetchListens(env, { count: 5 });
 
     const songs = tracks
-      .map(track => `${track.name} by ${track.artist?.["#text"] || "unknown"}`)
+      .map(track => `${track.track_name} by ${track.artist || "unknown"}`)
       .join(", ");
 
     if (!songs) {
@@ -358,7 +412,18 @@ async function refreshPresence(env) {
       ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=128`
       : "https://cdn.discordapp.com/embed/avatars/0.png",
     custom_status: customStatus?.state || "",
-    devices
+    devices,
+    spotify: d.listening_to_spotify && d.spotify
+      ? {
+          track_name: d.spotify.song || "",
+          artist: (d.spotify.artist || "").replaceAll(";", ","),
+          album: d.spotify.album || "",
+          album_art: d.spotify.album_art_url || "",
+          track_url: d.spotify.track_id
+            ? `https://open.spotify.com/track/${d.spotify.track_id}`
+            : ""
+        }
+      : null
   });
 
   const isOnline = status !== "offline";
@@ -423,16 +488,7 @@ async function archiveTracks(env, tracks) {
   const statements = [];
 
   for (const track of tracks) {
-    if (track["@attr"]?.nowplaying) continue;
-    if (!track.date?.uts) continue;
-
-    const trackName = track.name || "";
-    const artist = track.artist?.["#text"] || "";
-    const albumArt = track.image?.[2]?.["#text"] || "";
-    const trackUrl = track.url || "";
-    const playedAt = new Date(Number(track.date.uts) * 1000).toISOString();
-
-    if (!trackName) continue;
+    if (!track.track_name || !track.played_at) continue;
 
     statements.push(
       env.DB.prepare(`
@@ -446,7 +502,7 @@ async function archiveTracks(env, tracks) {
           AND artist = ?2
           AND played_at = ?5
         )
-      `).bind(trackName, artist, albumArt, trackUrl, playedAt)
+      `).bind(track.track_name, track.artist, track.album_art, track.track_url, track.played_at)
     );
   }
 
@@ -457,57 +513,75 @@ async function archiveTracks(env, tracks) {
   return results.reduce((total, result) => total + (result.meta?.changes || 0), 0);
 }
 
-// Works back through Last.fm history a few pages at a time until the last
-// ARCHIVE_BACKFILL_DAYS days are archived. Progress is saved between runs.
-async function backfillArchive(env) {
-  let state = await getState(env, "archive_backfill");
-
-  if (!state || state.days !== ARCHIVE_BACKFILL_DAYS) {
-    const to = Math.floor(Date.now() / 1000);
-
-    state = {
-      days: ARCHIVE_BACKFILL_DAYS,
-      from: to - ARCHIVE_BACKFILL_DAYS * 24 * 60 * 60,
-      to,
-      page: 1,
-      done: false
-    };
-  }
-
-  if (state.done) return { inserted: 0, done: true };
-
+// Imports listens older than `before` (or the newest, if not set) and newer
+// than `since`, a page at a time. Returns where it stopped if it ran out of
+// pages before reaching `since`.
+async function importListens(env, { since, before, pages }) {
+  let maxTs = before;
   let inserted = 0;
 
-  for (let i = 0; i < ARCHIVE_BACKFILL_PAGES_PER_RUN && !state.done; i++) {
-    const { tracks, totalPages } = await fetchRecentTracks({
-      limit: ARCHIVE_PAGE_SIZE,
-      page: state.page,
-      from: state.from,
-      to: state.to
-    });
+  for (let page = 0; page < pages; page++) {
+    const listens = await fetchListens(env, { count: LISTENS_PAGE_SIZE, maxTs });
+    const fresh = listens.filter(listen => listen.uts > since);
 
-    inserted += await archiveTracks(env, tracks);
+    inserted += await archiveTracks(env, fresh);
 
-    state.page++;
-    state.done = state.page > totalPages;
+    if (!listens.length || fresh.length < listens.length || listens.length < LISTENS_PAGE_SIZE) {
+      return { inserted, pagesUsed: page + 1, stoppedAt: null };
+    }
 
-    await setState(env, "archive_backfill", state);
+    maxTs = listens[listens.length - 1].uts;
   }
 
-  return { inserted, done: state.done };
+  return { inserted, pagesUsed: pages, stoppedAt: maxTs };
 }
 
+// Saves every ListenBrainz listen newer than the newest archived play. If
+// there are more than one run can fetch, the gap that is left is saved and
+// filled in on the following runs.
 async function syncArchive(env) {
-  const { tracks } = await fetchRecentTracks({ limit: ARCHIVE_PAGE_SIZE });
+  const [newest, gap] = await Promise.all([
+    env.DB.prepare("SELECT MAX(played_at) AS played_at FROM nowplaying_archive").first(),
+    getState(env, "archive_gap")
+  ]);
 
-  let inserted = await archiveTracks(env, tracks);
+  const newestTs = newest?.played_at
+    ? Math.floor(new Date(newest.played_at).getTime() / 1000)
+    : 0;
 
-  const backfill = await backfillArchive(env);
-  inserted += backfill.inserted;
+  const latest = await importListens(env, {
+    since: newestTs,
+    pages: ARCHIVE_PAGES_PER_RUN
+  });
 
-  await setState(env, "archive_synced_at", new Date().toISOString());
+  let inserted = latest.inserted;
+  let nextGap = gap;
 
-  return { inserted, backfillDone: backfill.done };
+  if (latest.stoppedAt) {
+    // Ran out of pages: an older gap is left (and takes over any older one,
+    // which ends earlier on the timeline and is filled in after it)
+    nextGap = { since: gap ? gap.since : newestTs, before: latest.stoppedAt };
+  } else if (gap) {
+    const pagesLeft = ARCHIVE_PAGES_PER_RUN - latest.pagesUsed;
+
+    if (pagesLeft > 0) {
+      const older = await importListens(env, {
+        since: gap.since,
+        before: gap.before,
+        pages: pagesLeft
+      });
+
+      inserted += older.inserted;
+      nextGap = older.stoppedAt ? { since: gap.since, before: older.stoppedAt } : null;
+    }
+  }
+
+  await Promise.all([
+    setState(env, "archive_gap", nextGap || null),
+    setState(env, "archive_synced_at", new Date().toISOString())
+  ]);
+
+  return { inserted, caughtUp: !nextGap };
 }
 
 async function updateArchive(env) {
@@ -517,11 +591,11 @@ async function updateArchive(env) {
     return json({
       success: true,
       inserted: result.inserted,
-      catching_up: !result.backfillDone
+      catching_up: !result.caughtUp
     });
   } catch (error) {
     console.error("Archive update failed:", error);
-    return json({ success: false, error: "Last.fm unavailable" }, 502);
+    return json({ success: false, error: "Music history unavailable" }, 502);
   }
 }
 
@@ -579,7 +653,7 @@ async function getArchiveRecent(env) {
 }
 
 async function getArchiveStats(env) {
-  const [totals, syncedAt, backfill] = await Promise.all([
+  const [totals, syncedAt] = await Promise.all([
     env.DB.prepare(`
       SELECT
         COUNT(*) AS plays,
@@ -588,8 +662,7 @@ async function getArchiveStats(env) {
         MIN(played_at) AS first_played_at
       FROM nowplaying_archive
     `).first(),
-    getState(env, "archive_synced_at"),
-    getState(env, "archive_backfill")
+    getState(env, "archive_synced_at")
   ]);
 
   return json({
@@ -598,8 +671,72 @@ async function getArchiveStats(env) {
     tracks: totals?.tracks || 0,
     first_played_at: totals?.first_played_at || null,
     synced_at: syncedAt,
-    catching_up: !backfill?.done
+    catching_up: false
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Home page music                                                     */
+/* ------------------------------------------------------------------ */
+
+async function getMusic(request, env, ctx) {
+  const cache = caches.default;
+  const cacheKey = new Request(new URL("/api/music", request.url).toString());
+
+  const cached = await cache.match(cacheKey);
+  if (cached) return cached;
+
+  let nowPlaying = null;
+  let recent = [];
+  let failed = false;
+
+  const [playingResult, recentResult] = await Promise.allSettled([
+    fetchPlayingNow(env),
+    fetchListens(env, { count: 6 })
+  ]);
+
+  if (playingResult.status === "fulfilled") {
+    nowPlaying = playingResult.value;
+  } else {
+    failed = true;
+    console.error("Playing now failed:", playingResult.reason);
+  }
+
+  if (recentResult.status === "fulfilled") {
+    recent = recentResult.value.map(({ uts, ...track }) => track);
+  } else {
+    failed = true;
+    console.error("Recent listens failed:", recentResult.reason);
+  }
+
+  // ListenBrainz can lag behind Spotify, so Discord's live Spotify
+  // activity wins when there is one.
+  const presence = await env.DB.prepare(
+    "SELECT status, payload FROM discord_presence WHERE id = 1"
+  ).first();
+
+  if (presence && presence.status !== "offline") {
+    try {
+      const spotify = JSON.parse(presence.payload || "{}").spotify;
+      if (spotify?.track_name) nowPlaying = spotify;
+    } catch {
+      // Keep the ListenBrainz answer
+    }
+  }
+
+  if (failed && !nowPlaying && !recent.length) {
+    return json({ error: "Music history unavailable" }, 502);
+  }
+
+  const response = json(
+    { now_playing: nowPlaying, recent },
+    200,
+    { "Cache-Control": `public, max-age=${MUSIC_CACHE_SECONDS}` }
+  );
+
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+
+  return response;
 }
 
 /* ------------------------------------------------------------------ */
@@ -621,6 +758,7 @@ async function handleApi(request, env, ctx, url) {
   }
 
   if (pathname === "/api/discord") return getDiscord(env);
+  if (pathname === "/api/music") return getMusic(request, env, ctx);
 
   if (pathname === "/api/archive/update") return updateArchive(env);
   if (pathname === "/api/archive/top") return getArchiveTop(url, env);
@@ -648,7 +786,7 @@ export default {
 
   // Runs on the schedule in wrangler.toml, whether or not anyone is visiting:
   // every minute it records the Discord status, and every tenth minute it
-  // saves new Last.fm plays to the music archive.
+  // saves new ListenBrainz plays to the music archive.
   async scheduled(controller, env, ctx) {
     await ensureSchema(env);
 

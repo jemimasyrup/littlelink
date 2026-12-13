@@ -188,9 +188,6 @@
   <script src="js/xp.js"></script>
 
   <script>
-    const lastfmUsername = "hp173011";
-    const lastfmApiKey = "be3c5d62a114a966685354a725e8738e";
-
     const STATUS_LABELS = {
       online: "Online",
       idle: "Idle",
@@ -344,22 +341,22 @@
     /* -------------------------------------------------------------- */
 
     function trackDetails(track) {
-      const artist = track.artist?.["#text"] || "";
+      const name = track.track_name || "";
+      const artist = track.artist || "";
 
       return {
-        name: track.name || "",
+        name,
         artist,
-        nowPlaying: Boolean(track["@attr"]?.nowplaying),
-        image: XP.safeURL(track.image?.[2]?.["#text"], "images/icons/spotify.svg"),
+        image: XP.safeURL(track.album_art, "images/icons/spotify.svg"),
         url: XP.safeURL(
-          track.url,
-          `https://open.spotify.com/search/${encodeURIComponent(track.name + " " + artist)}`
+          track.track_url,
+          `https://open.spotify.com/search/${encodeURIComponent(name + " " + artist)}`
         ),
-        playedAt: track.date?.uts ? new Date(track.date.uts * 1000) : null
+        playedAt: track.played_at ? new Date(track.played_at) : null
       };
     }
 
-    function renderNowPlaying(track) {
+    function renderNowPlaying(track, nowPlaying) {
       const box = document.getElementById("lastfm-nowplaying");
 
       if (!box) return;
@@ -379,7 +376,7 @@
             <strong>${XP.escapeHTML(t.name)}</strong>
             <span>${XP.escapeHTML(t.artist)}</span>
             <small>
-              ${t.nowPlaying
+              ${nowPlaying
                 ? `<span class="equalizer" aria-hidden="true"><i></i><i></i><i></i></span>Playing now`
                 : `Last played ${XP.escapeHTML(t.playedAt ? XP.formatWhen(t.playedAt) : "")}`}
             </small>
@@ -419,16 +416,29 @@
     // One request feeds both the "Listening to" box and the history window
     async function loadMusic() {
       try {
-        const url = `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user=${lastfmUsername}&api_key=${lastfmApiKey}&format=json&limit=6`;
+        const response = await fetch("/api/music");
 
-        const response = await fetch(url);
+        if (!response.ok) throw new Error("Request failed");
+
         const data = await response.json();
+        const recent = data.recent || [];
 
-        // Last.fm returns a bare object instead of an array for one track
-        const tracks = [].concat(data.recenttracks?.track || []);
+        if (data.now_playing) {
+          renderNowPlaying(data.now_playing, true);
 
-        renderNowPlaying(tracks[0]);
-        renderHistory(tracks.slice(1, 6));
+          // Don't list the song that's playing twice
+          const playing = data.now_playing;
+          renderHistory(
+            recent
+              .filter((track, index) => !(index === 0
+                && track.track_name === playing.track_name
+                && track.artist === playing.artist))
+              .slice(0, 5)
+          );
+        } else {
+          renderNowPlaying(recent[0], false);
+          renderHistory(recent.slice(1, 6));
+        }
       } catch {
         document.getElementById("lastfm-nowplaying").innerHTML =
           `<div class="empty-state">Spotify status failed to load.</div>`;
