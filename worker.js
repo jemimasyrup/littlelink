@@ -1,6 +1,6 @@
 // Your ListenBrainz username. Can also be set as a LISTENBRAINZ_USER
 // variable in the Cloudflare dashboard, which wins over this one.
-const LISTENBRAINZ_USER = "CHANGE_ME";
+const LISTENBRAINZ_USER = "hp173011";
 const DISCORD_ID = "783776027846639688";
 
 // gemini-2.0-flash has been retired by Google. Override with a GEMINI_MODEL
