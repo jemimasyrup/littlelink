@@ -20,6 +20,13 @@ const MUSIC_CACHE_SECONDS = 30;
 const LISTENS_PAGE_SIZE = 1000;
 const ARCHIVE_PAGES_PER_RUN = 5;
 
+// Most Spotify cover lookups made in one go (new plays, or old archived
+// plays that are still missing a cover)
+const COVER_LOOKUPS_PER_RUN = 40;
+
+// A song Spotify had no cover for is asked about again after this long
+const COVER_RETRY_DAYS = 7;
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Cloudflare can keep a cached entry past its max-age, so cache keys carry
@@ -93,6 +100,13 @@ async function setUpSchema(env) {
         last_online_at TEXT,
         checked_at TEXT NOT NULL,
         payload TEXT
+      )
+    `),
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS cover_cache (
+        track_url TEXT PRIMARY KEY,
+        art TEXT NOT NULL,
+        checked_at TEXT NOT NULL
       )
     `),
     env.DB.prepare(`
@@ -277,6 +291,148 @@ async function fetchListens(env, { count = 25, maxTs, minTs } = {}) {
   });
 
   return listens.map(listen => ({ ...normalizeListen(listen), uts: listen.listened_at }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Spotify covers                                                      */
+/* ------------------------------------------------------------------ */
+
+// ListenBrainz only has a cover once it has matched a play to MusicBrainz,
+// which can take hours (or never happen). Spotify's public oEmbed endpoint
+// gives the cover for any Spotify track link, with no key.
+
+function spotifyTrackUrl(url) {
+  const match = /open\.spotify\.com\/track\/([A-Za-z0-9]+)/.exec(url || "");
+  return match ? `https://open.spotify.com/track/${match[1]}` : null;
+}
+
+async function fetchSpotifyCover(trackUrl) {
+  const response = await fetch(
+    `https://open.spotify.com/oembed?url=${encodeURIComponent(trackUrl)}`
+  );
+
+  // A removed or unknown track: remember that there's no cover
+  if (response.status === 404 || response.status === 400) return "";
+
+  if (!response.ok) {
+    throw new Error(`Spotify oEmbed responded with ${response.status}`);
+  }
+
+  const data = await response.json();
+
+  return /^https:\/\//.test(data.thumbnail_url || "") ? data.thumbnail_url : "";
+}
+
+// Returns a Map of Spotify track link -> cover URL ("" if there is none).
+// Answers are saved, so each song is only looked up once.
+async function lookupCovers(env, links, limit = COVER_LOOKUPS_PER_RUN) {
+  const covers = new Map();
+  const wanted = [...new Set(links.map(spotifyTrackUrl).filter(Boolean))];
+
+  if (!wanted.length) return covers;
+
+  const retryBefore = new Date(Date.now() - COVER_RETRY_DAYS * DAY_MS).toISOString();
+  const missing = [];
+
+  // D1 allows up to 100 bound values per query
+  for (let i = 0; i < wanted.length; i += 90) {
+    const chunk = wanted.slice(i, i + 90);
+
+    const rows = await env.DB.prepare(
+      `SELECT track_url, art, checked_at FROM cover_cache
+       WHERE track_url IN (${chunk.map(() => "?").join(",")})`
+    ).bind(...chunk).all();
+
+    const known = new Map(rows.results.map(row => [row.track_url, row]));
+
+    for (const url of chunk) {
+      const row = known.get(url);
+
+      if (row && (row.art || row.checked_at > retryBefore)) {
+        covers.set(url, row.art);
+      } else {
+        missing.push(url);
+      }
+    }
+  }
+
+  const lookups = await Promise.allSettled(
+    missing.slice(0, limit).map(async url => [url, await fetchSpotifyCover(url)])
+  );
+
+  const now = new Date().toISOString();
+  const saves = [];
+
+  for (const result of lookups) {
+    if (result.status !== "fulfilled") {
+      console.error("Cover lookup failed:", result.reason);
+      continue;
+    }
+
+    const [url, art] = result.value;
+
+    covers.set(url, art);
+
+    saves.push(
+      env.DB.prepare(`
+        INSERT INTO cover_cache (track_url, art, checked_at) VALUES (?1, ?2, ?3)
+        ON CONFLICT (track_url) DO UPDATE SET art = ?2, checked_at = ?3
+      `).bind(url, art, now)
+    );
+  }
+
+  if (saves.length) await env.DB.batch(saves);
+
+  return covers;
+}
+
+// Fills in album_art from Spotify for any track that doesn't have one
+async function fillCovers(env, tracks, limit) {
+  const needCover = tracks.filter(track => track && !track.album_art && spotifyTrackUrl(track.track_url));
+
+  if (!needCover.length) return;
+
+  const covers = await lookupCovers(env, needCover.map(track => track.track_url), limit);
+
+  for (const track of needCover) {
+    const art = covers.get(spotifyTrackUrl(track.track_url));
+    if (art) track.album_art = art;
+  }
+}
+
+// Gives archived plays that were saved without a cover one, a batch per run
+async function backfillArchiveCovers(env) {
+  const rows = await env.DB.prepare(`
+    SELECT DISTINCT track_url
+    FROM nowplaying_archive
+    WHERE (album_art IS NULL OR album_art = '')
+    AND track_url LIKE '%open.spotify.com/track/%'
+    AND track_url NOT IN (
+      SELECT track_url FROM cover_cache
+      WHERE art = '' AND checked_at > ?
+    )
+    LIMIT ?
+  `).bind(
+    new Date(Date.now() - COVER_RETRY_DAYS * DAY_MS).toISOString(),
+    COVER_LOOKUPS_PER_RUN
+  ).all();
+
+  const links = rows.results.map(row => row.track_url);
+  const covers = await lookupCovers(env, links);
+
+  const updates = links
+    .map(link => [link, covers.get(spotifyTrackUrl(link))])
+    .filter(([, art]) => art)
+    .map(([link, art]) =>
+      env.DB.prepare(`
+        UPDATE nowplaying_archive SET album_art = ?
+        WHERE track_url = ? AND (album_art IS NULL OR album_art = '')
+      `).bind(art, link)
+    );
+
+  if (updates.length) await env.DB.batch(updates);
+
+  return updates.length;
 }
 
 async function fetchPlayingNow(env) {
@@ -531,6 +687,13 @@ async function importListens(env, { since, before, pages }) {
     const listens = await fetchListens(env, { count: LISTENS_PAGE_SIZE, maxTs });
     const fresh = listens.filter(listen => listen.uts > since);
 
+    try {
+      await fillCovers(env, fresh);
+    } catch (error) {
+      // Saving the plays matters more; the backfill adds covers later
+      console.error("Covers for new plays failed:", error);
+    }
+
     inserted += await archiveTracks(env, fresh);
 
     if (!listens.length || fresh.length < listens.length || listens.length < LISTENS_PAGE_SIZE) {
@@ -741,6 +904,12 @@ async function getMusic(request, env, ctx) {
     }
   }
 
+  try {
+    await fillCovers(env, [nowPlaying, ...recent]);
+  } catch (error) {
+    console.error("Covers for home page failed:", error);
+  }
+
   if (failed && !nowPlaying && !recent.length) {
     return json({ error: "Music history unavailable" }, 502);
   }
@@ -812,7 +981,7 @@ export default {
 
   // Runs on the schedule in wrangler.toml, whether or not anyone is visiting:
   // every minute it records the Discord status, and every tenth minute it
-  // saves new ListenBrainz plays to the music archive.
+  // saves new ListenBrainz plays to the music archive and fills in covers.
   async scheduled(controller, env, ctx) {
     await ensureSchema(env);
 
@@ -822,7 +991,10 @@ export default {
 
     if (new Date(controller.scheduledTime).getUTCMinutes() % 10 === 0) {
       jobs.push(
-        syncArchive(env).catch(error => console.error("Archive sync failed:", error))
+        syncArchive(env)
+          .catch(error => console.error("Archive sync failed:", error))
+          .then(() => backfillArchiveCovers(env))
+          .catch(error => console.error("Cover backfill failed:", error))
       );
     }
 

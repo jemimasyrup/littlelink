@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS discord_presence (
   payload TEXT
 );
 
+-- Spotify cover per track link ('' = Spotify had none)
+CREATE TABLE IF NOT EXISTS cover_cache (
+  track_url TEXT PRIMARY KEY,
+  art TEXT NOT NULL,
+  checked_at TEXT NOT NULL
+);
+
 -- Small key/value store (archive sync progress)
 CREATE TABLE IF NOT EXISTS site_state (
   key TEXT PRIMARY KEY,
