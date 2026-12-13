@@ -36,6 +36,19 @@ function cacheKeyFor(request, path, seconds) {
   return new Request(new URL(`${path}?slot=${slot}`, request.url).toString());
 }
 
+// Cloudflare rewrites anything served from its cache to "keep for 4 hours"
+// in the browser, so a cached answer is copied into a new response that
+// tells browsers not to keep it.
+async function fresh(cached) {
+  return new Response(await cached.text(), {
+    status: cached.status,
+    headers: {
+      "Content-Type": cached.headers.get("Content-Type") || "application/json",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
 function json(data, status = 200, headers = {}) {
   return Response.json(data, { status, headers });
 }
@@ -451,7 +464,7 @@ async function getMood(request, env, ctx) {
   const cacheKey = cacheKeyFor(request, "/api/mood", MOOD_CACHE_SECONDS);
 
   const cached = await cache.match(cacheKey);
-  if (cached) return cached;
+  if (cached) return fresh(cached);
 
   try {
     if (!env.GEMINI_API_KEY) {
@@ -506,13 +519,11 @@ No quotation marks.
       return json({ mood: "too mysterious to analyse" });
     }
 
-    const response = json({ mood }, 200, {
+    ctx.waitUntil(cache.put(cacheKey, json({ mood }, 200, {
       "Cache-Control": `public, max-age=${MOOD_CACHE_SECONDS}`
-    });
+    })));
 
-    ctx.waitUntil(cache.put(cacheKey, response.clone()));
-
-    return response;
+    return json({ mood }, 200, { "Cache-Control": "no-store" });
   } catch (error) {
     // Log the real reason for `wrangler tail`, but don't show it to visitors
     console.error("Mood failed:", error);
@@ -854,7 +865,7 @@ async function getMusic(request, env, ctx) {
   const cacheKey = cacheKeyFor(request, "/api/music", MUSIC_CACHE_SECONDS);
 
   const cached = await cache.match(cacheKey);
-  if (cached) return cached;
+  if (cached) return fresh(cached);
 
   let nowPlaying = null;
   let recent = [];
@@ -969,7 +980,14 @@ export default {
 
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await handleApi(request, env, ctx, url);
+        const response = await handleApi(request, env, ctx, url);
+
+        // Live data: browsers should always ask again
+        if (!response.headers.has("Cache-Control")) {
+          response.headers.set("Cache-Control", "no-store");
+        }
+
+        return response;
       } catch (error) {
         console.error("API error:", error);
         return json({ error: "Something went wrong" }, 500);

@@ -313,7 +313,7 @@
       const box = document.getElementById("discord-status");
 
       try {
-        const response = await fetch("/api/discord");
+        const response = await fetch("/api/discord", { cache: "no-store" });
 
         if (!response.ok) throw new Error("Request failed");
 
@@ -416,7 +416,7 @@
     // One request feeds both the "Listening to" box and the history window
     async function loadMusic() {
       try {
-        const response = await fetch("/api/music");
+        const response = await fetch("/api/music", { cache: "no-store" });
 
         if (!response.ok) throw new Error("Request failed");
 
